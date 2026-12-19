@@ -6746,6 +6746,59 @@ describe("ClaudeAdapter streaming, thinking, tool outputs, errors, usage & compa
       }).pipe(Effect.provide(layerAdapterTest)),
   );
 
+  it.effect.each([{ arrives: "after-run-starts" }, { arrives: "before-run-starts" }])(
+    "shows an idle /compact from its start, with its frames arriving $arrives",
+    ({ arrives }) =>
+      Effect.gen(function* () {
+        const h = yield* makeClaudeHarness();
+        yield* h.startTurn("Do the work.");
+        yield* h.finishTurn("Done.");
+
+        yield* h.claude.emitAndWait(F.status("compacting"));
+        yield* h.awaitContinuation(1);
+
+        const rest = [
+          F.status(null, { compactResult: "success" }),
+          F.compactBoundary({ trigger: "manual", pre_tokens: 9000, post_tokens: 900 }),
+          F.raw({
+            type: "user",
+            message: { role: "user", content: "This session is being continued..." },
+            parent_tool_use_id: null,
+          }),
+          F.result({ result: "", numTurns: 0 }),
+        ];
+        const compactionItems = () =>
+          h.harness
+            .eventsOf("turn_item.updated")
+            .flatMap((event) => (event.turnItem.type === "compaction" ? [event.turnItem] : []));
+        const startContinuation = h.startWakeTurn("Background activity updated.", {
+          providerTurnOrdinal: 2,
+        });
+        if (arrives === "after-run-starts") {
+          yield* startContinuation;
+          yield* h.harness.awaitMatchingEvent(
+            () => compactionItems().length > 0,
+            "running compaction item",
+          );
+          assert.deepEqual(
+            compactionItems().map((item) => item.status),
+            ["running"],
+          );
+          yield* h.claude.emitAll(rest);
+        } else {
+          for (const frame of rest) yield* h.claude.emitAndWait(frame);
+          assert.lengthOf(h.continuationRequests, 1);
+          yield* startContinuation;
+        }
+        assert.equal((yield* h.awaitTerminal(2)).status, "completed");
+        assert.equal(compactionItems()[0]?.status, "running");
+        const last = compactionItems().at(-1);
+        assert.equal(last?.status, "completed");
+        assert.equal(last?.title, "Context compacted");
+        assert.equal(new Set(compactionItems().map((item) => item.id)).size, 1);
+      }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
   it.effect("resolves API retries on resumed assistant activity and cancels the retry budget", () =>
     Effect.gen(function* () {
       const h = yield* makeClaudeHarness();
